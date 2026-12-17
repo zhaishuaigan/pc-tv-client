@@ -1,0 +1,654 @@
+/* 看电视 - 渲染进程逻辑 */
+(function () {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const video = $('video');
+
+  const GROUP_ORDER = ['央视', '卫视', '地方台', '电影', '纪录', '少儿', '春晚', '其他'];
+
+  let allChannels = [];
+  let filteredChannels = [];
+  let activeGroup = '央视';
+  let currentChannel = null;
+  let currentSourceIndex = 0;
+
+  let hls = null;
+  let flvPlayer = null;
+  let loadTimer = null;
+  let loadRetry = 0;
+  let badgeTimer = null;
+  let controlsTimer = null;
+  let userMuted = false;
+
+  video.muted = false;
+  video.volume = 0.8;
+
+  /* ---------------- 工具 ---------------- */
+  function normalizeGroup(group) {
+    if (!group) return '其他';
+    if (/央视|CCTV|中央/i.test(group)) return '央视';
+    if (/卫视|卫星/i.test(group)) return '卫视';
+    if (/地方|城市|市台|本地/i.test(group)) return '地方台';
+    if (/电影/i.test(group)) return '电影';
+    if (/纪录/i.test(group)) return '纪录';
+    if (/少儿|儿童|动画/i.test(group)) return '少儿';
+    if (/春晚/i.test(group)) return '春晚';
+    return '其他';
+  }
+
+  function channelKey(name) {
+    const n = String(name || '').trim();
+    const cctv = n.match(/^CCTV\s*[-—_]?\s*(\d+)\s*(\+)?/i);
+    if (cctv) return 'cctv' + Number(cctv[1]) + (cctv[2] || '');
+    return n
+      .toLowerCase()
+      .replace(/[\s\-—_·、]/g, '')
+      .replace(/(高清|标清|超清|频道|hd|sd|4k)$/i, '');
+  }
+
+  function parseM3U(text) {
+    const lines = String(text || '').split(/\r?\n/);
+    const map = new Map();
+    let pending = null;
+
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) continue;
+      if (line.startsWith('#EXTINF')) {
+        const attr = (key) => {
+          const m = line.match(new RegExp(key + '="([^"]*)"', 'i'));
+          return m ? m[1] : '';
+        };
+        const comma = line.indexOf(',');
+        const display = (comma >= 0 ? line.slice(comma + 1) : '').trim();
+        const tvgName = attr('tvg-name') || display;
+        const name = display || tvgName;
+        const group = normalizeGroup(attr('group-title'));
+        const logo = attr('tvg-logo');
+        pending = { name, group, logo, key: channelKey(name || tvgName) };
+        continue;
+      }
+      if (line.startsWith('#')) continue;
+      if (pending && /^(https?:\/\/|rtmp:\/\/)/i.test(line)) {
+        if (!pending.name) { pending = null; continue; }
+        let item = map.get(pending.key);
+        if (!item) {
+          item = {
+            id: 'ch-' + Math.random().toString(36).slice(2, 9),
+            key: pending.key,
+            name: pending.name,
+            group: pending.group,
+            logo: pending.logo,
+            urls: []
+          };
+          map.set(pending.key, item);
+        } else if (/咪咕/.test(item.name) && !/咪咕/.test(pending.name)) {
+          // 用正式频道名替换备用线路名，保留更清晰的展示
+          item.name = pending.name;
+          item.group = pending.group;
+          item.logo = pending.logo;
+        }
+        if (!item.urls.includes(line)) item.urls.push(line);
+        pending = null;
+      }
+    }
+
+    return sortChannels(Array.from(map.values()));
+  }
+
+  // 央视按频道号排序，其余按名称排序
+  function sortChannels(channels) {
+    channels.sort((a, b) => {
+      const gi = GROUP_ORDER.indexOf(a.group) - GROUP_ORDER.indexOf(b.group);
+      if (gi !== 0) return gi;
+      const ac = /^CCTV/i.test(a.name);
+      const bc = /^CCTV/i.test(b.name);
+      if (ac !== bc) return ac ? -1 : 1;
+      const na = a.name.match(/(\d+)/);
+      const nb = b.name.match(/(\d+)/);
+      if (na && nb) return parseInt(na[1], 10) - parseInt(nb[1], 10);
+      return a.name.localeCompare(b.name, 'zh-CN');
+    });
+    return channels;
+  }
+
+  // 合并多个源的频道，同名频道保留所有可用线路
+  function mergeChannelLists(lists) {
+    const map = new Map();
+    lists.forEach((channels) => {
+      channels.forEach((ch) => {
+        let item = map.get(ch.key);
+        if (!item) {
+          item = { ...ch, urls: [] };
+          map.set(ch.key, item);
+        } else if (/咪咕/.test(item.name) && !/咪咕/.test(ch.name)) {
+          item.name = ch.name;
+          item.group = ch.group;
+          item.logo = ch.logo;
+        }
+        ch.urls.forEach((url) => {
+          if (!item.urls.includes(url)) item.urls.push(url);
+        });
+      });
+    });
+    return sortChannels(Array.from(map.values()));
+  }
+
+  function findDefaultChannel(channels) {
+    return (
+      channels.find((c) => c.key === 'cctv1' || /^CCTV[-—\s]?1(综合)?$/i.test(c.name.trim())) ||
+      channels.find((c) => c.group === '央视') ||
+      channels[0] ||
+      null
+    );
+  }
+
+  function setLoading(title, desc) {
+    $('loading-spinner').hidden = false;
+    $('state-icon').hidden = true;
+    $('state-title').textContent = title || '正在连接频道…';
+    $('state-desc').textContent = desc || '';
+    $('retry-btn').hidden = true;
+    $('center-state').hidden = false;
+  }
+
+  function setError(title, desc) {
+    $('loading-spinner').hidden = true;
+    $('state-icon').hidden = false;
+    $('state-title').textContent = title || '播放失败';
+    $('state-desc').textContent = desc || '';
+    $('retry-btn').hidden = false;
+    $('center-state').hidden = false;
+  }
+
+  function clearState() {
+    $('center-state').hidden = true;
+  }
+
+  function showBadge(name) {
+    const badge = $('channel-badge');
+    badge.innerHTML = '<span class="badge-dot"></span><span></span>';
+    badge.lastElementChild.textContent = name;
+    badge.hidden = false;
+    requestAnimationFrame(() => badge.classList.add('show'));
+    clearTimeout(badgeTimer);
+    badgeTimer = setTimeout(() => badge.classList.remove('show'), 4200);
+  }
+
+  /* ---------------- 播放 ---------------- */
+  function stopCurrent() {
+    clearTimeout(loadTimer);
+    if (hls) {
+      try { hls.destroy(); } catch (e) {}
+      hls = null;
+    }
+    if (flvPlayer) {
+      try { flvPlayer.pause(); flvPlayer.unload(); flvPlayer.detachMediaElement(); flvPlayer.destroy(); } catch (e) {}
+      flvPlayer = null;
+    }
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    $('ctrl-play').querySelector('.icon-play').hidden = false;
+    $('ctrl-play').querySelector('.icon-pause').hidden = true;
+  }
+
+  function tryNextSource() {
+    if (!currentChannel) return setError('无法播放', '该频道暂无可用线路，请切换其他频道。');
+    if (loadRetry < currentChannel.urls.length - 1) {
+      loadRetry += 1;
+      currentSourceIndex = (currentSourceIndex + 1) % currentChannel.urls.length;
+      playChannel(currentChannel, currentSourceIndex, true);
+    } else {
+      setError('播放失败', '已尝试全部线路仍无法连接，可能是源暂时失效。可点击重试或切换频道。');
+    }
+  }
+
+  function armLoadTimeout() {
+    clearTimeout(loadTimer);
+    loadTimer = setTimeout(() => {
+      if (video.readyState < 2) tryNextSource();
+    }, 20000);
+  }
+
+  function handlePlayError(err) {
+    console.warn('播放错误:', err && (err.message || err.type || err));
+    tryNextSource();
+  }
+
+  function playChannel(channel, sourceIndex, isRetry) {
+    if (!channel || !channel.urls.length) return;
+    const retryCount = isRetry ? loadRetry : 0;
+    stopCurrent();
+    loadRetry = retryCount;
+    currentChannel = channel;
+    currentSourceIndex = sourceIndex || 0;
+    const url = channel.urls[currentSourceIndex % channel.urls.length];
+
+    $('current-name').textContent = channel.name;
+    document.title = channel.name + ' - 看电视';
+    showBadge(channel.name);
+    setLoading('正在播放 ' + channel.name, isRetry ? '正在尝试备用线路…' : '正在连接直播流…');
+    renderChannelList();
+    updateActiveItem();
+
+    const isHls = /\.m3u8($|\?|#)/i.test(url) || /hls/i.test(url);
+    const isFlv = /\.flv($|\?|#)/i.test(url) || /flv/i.test(url);
+
+    try {
+      if (isHls && window.Hls && Hls.isSupported()) {
+        hls = new Hls({
+          lowLatencyMode: true,
+          enableWorker: true,
+          maxBufferLength: 12,
+          maxMaxBufferLength: 24,
+          backBufferLength: 10,
+          fragLoadingMaxRetry: 1,
+          manifestLoadingMaxRetry: 1,
+          levelLoadingMaxRetry: 1
+        });
+        hls.loadSource(url);
+        hls.attachMedia(video);
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          video.play().catch(() => {});
+        });
+        hls.on(Hls.Events.ERROR, (event, data) => {
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            handlePlayError('网络错误');
+          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            try { hls.recoverMediaError(); } catch (e) { handlePlayError('媒体错误'); }
+          } else {
+            handlePlayError('未知错误');
+          }
+        });
+      } else if (isHls && video.canPlayType('application/vnd.apple.mpegurl')) {
+        video.src = url;
+        video.play().catch(() => {});
+      } else if (isFlv && window.flvjs && flvjs.isSupported()) {
+        flvPlayer = flvjs.createPlayer(
+          { type: 'flv', url: url, isLive: true, cors: true },
+          { enableWorker: true, lazyLoad: false }
+        );
+        flvPlayer.attachMediaElement(video);
+        flvPlayer.load();
+        flvPlayer.play().catch(() => {});
+        flvPlayer.on(flvjs.Events.ERROR, () => handlePlayError('FLV 流错误'));
+      } else {
+        video.src = url;
+        video.play().catch(() => {});
+      }
+    } catch (e) {
+      setError('播放出错', e.message || String(e));
+      return;
+    }
+    armLoadTimeout();
+  }
+
+  // 首播开始后（或启动 8 秒后）再加载台标，避免拖慢首屏
+  function loadVisibleLogos() {
+    document.querySelectorAll('.ch-logo img[data-src]').forEach((img) => {
+      img.src = img.dataset.src;
+      delete img.dataset.src;
+    });
+  }
+
+  video.addEventListener('playing', () => {
+    clearTimeout(loadTimer);
+    clearState();
+    $('ctrl-play').querySelector('.icon-play').hidden = true;
+    $('ctrl-play').querySelector('.icon-pause').hidden = false;
+    setTimeout(loadVisibleLogos, 400);
+  });
+  video.addEventListener('error', () => {
+    if (video.error && video.error.code === 1) return; // 切换源时的正常中断
+    if (currentChannel) handlePlayError('视频加载失败');
+  });
+
+  /* ---------------- 菜单渲染 ---------------- */
+  function renderGroupTabs() {
+    const groups = new Set(allChannels.map((c) => c.group));
+    const list = GROUP_ORDER.filter((g) => groups.has(g));
+    if (!list.includes('全部')) list.unshift('全部');
+    const box = $('group-tabs');
+    box.innerHTML = '';
+    list.forEach((g) => {
+      const btn = document.createElement('button');
+      btn.className = 'group-tab' + (g === activeGroup ? ' active' : '');
+      btn.textContent = g;
+      btn.dataset.group = g;
+      btn.addEventListener('click', () => {
+        activeGroup = g;
+        renderGroupTabs();
+        renderChannelList();
+      });
+      box.appendChild(btn);
+    });
+  }
+
+  function applyFilter() {
+    const term = $('search').value.trim().toLowerCase();
+    filteredChannels = term
+      ? allChannels.filter((c) => c.name.toLowerCase().includes(term) || c.group.includes(term))
+      : activeGroup === '全部'
+        ? allChannels.slice()
+        : allChannels.filter((c) => c.group === activeGroup);
+    $('channel-count').textContent = filteredChannels.length;
+  }
+
+  function renderChannelList() {
+    applyFilter();
+    const box = $('channel-list');
+    box.innerHTML = '';
+    if (!filteredChannels.length) {
+      const tip = document.createElement('div');
+      tip.className = 'empty-tip';
+      tip.textContent = '没有找到匹配的频道\n换个关键词试试';
+      tip.style.whiteSpace = 'pre-line';
+      box.appendChild(tip);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    filteredChannels.forEach((ch) => {
+      const item = document.createElement('div');
+      item.className = 'channel-item' + (currentChannel && currentChannel.id === ch.id ? ' active' : '');
+      item.dataset.id = ch.id;
+
+      const logo = document.createElement('div');
+      logo.className = 'ch-logo';
+      const initial = document.createElement('span');
+      initial.className = 'ch-initial';
+      initial.textContent = ch.name.replace(/[^A-Za-z0-9\u4e00-\u9fa5]/g, '').slice(0, 2).toUpperCase();
+      logo.appendChild(initial);
+      if (ch.logo) {
+        // 台标延迟到首播开始后再下载，避免抢占启动带宽
+        const img = document.createElement('img');
+        img.loading = 'lazy';
+        img.dataset.src = ch.logo;
+        img.alt = '';
+        img.style.display = 'none';
+        img.addEventListener('load', () => {
+          initial.style.display = 'none';
+          img.style.display = '';
+        });
+        img.addEventListener('error', () => img.remove());
+        logo.appendChild(img);
+      }
+
+      const meta = document.createElement('div');
+      meta.className = 'ch-meta';
+      const name = document.createElement('span');
+      name.className = 'ch-name';
+      name.textContent = ch.name;
+      const sub = document.createElement('span');
+      sub.className = 'ch-sub';
+      sub.textContent = ch.group + ' · ' + ch.urls.length + ' 条线路';
+      meta.appendChild(name);
+      meta.appendChild(sub);
+
+      item.appendChild(logo);
+      item.appendChild(meta);
+      if (currentChannel && currentChannel.id === ch.id) {
+        const dot = document.createElement('span');
+        dot.className = 'ch-live';
+        item.appendChild(dot);
+      }
+      item.addEventListener('click', () => playChannel(ch, 0));
+      frag.appendChild(item);
+    });
+    box.appendChild(frag);
+    updateActiveItem();
+  }
+
+  function updateActiveItem() {
+    document.querySelectorAll('.channel-item').forEach((el) => {
+      const on = !!(currentChannel && el.dataset.id === currentChannel.id);
+      el.classList.toggle('active', on);
+      let dot = el.querySelector('.ch-live');
+      if (on && !dot) {
+        dot = document.createElement('span');
+        dot.className = 'ch-live';
+        el.appendChild(dot);
+      } else if (!on && dot) {
+        dot.remove();
+      }
+    });
+  }
+
+  function scrollToActive() {
+    const el = document.querySelector('.channel-item.active');
+    if (el) el.scrollIntoView({ block: 'nearest' });
+  }
+
+  /* ---------------- 菜单显示/隐藏 ---------------- */
+  function toggleMenu(force) {
+    const hide = typeof force === 'boolean' ? force : !document.body.classList.contains('menu-hidden');
+    document.body.classList.toggle('menu-hidden', hide);
+    $('menu-floater').hidden = !hide;
+  }
+
+  /* ---------------- 频道切换 ---------------- */
+  function stepChannel(delta) {
+    const list = filteredChannels.length ? filteredChannels : allChannels;
+    if (!list.length) return;
+    const idx = list.findIndex((c) => currentChannel && c.id === currentChannel.id);
+    const next = (idx + delta + list.length) % list.length;
+    playChannel(list[next], 0);
+    const el = document.querySelector('.channel-item.active');
+    if (el) el.scrollIntoView({ block: 'nearest' });
+  }
+
+  /* ---------------- 事件绑定 ---------------- */
+  function bindEvents() {
+    $('btn-min').addEventListener('click', () => window.tvAPI.minimize());
+    $('btn-max').addEventListener('click', () => window.tvAPI.maximize());
+    $('btn-close').addEventListener('click', () => window.tvAPI.close());
+    $('btn-full').addEventListener('click', toggleFullscreen);
+    $('ctrl-full').addEventListener('click', toggleFullscreen);
+    $('hide-menu').addEventListener('click', () => toggleMenu(true));
+    $('ctrl-menu').addEventListener('click', () => toggleMenu());
+    $('menu-floater').addEventListener('click', () => toggleMenu(false));
+    $('retry-btn').addEventListener('click', () => {
+      if (currentChannel) playChannel(currentChannel, 0);
+    });
+    $('ctrl-prev').addEventListener('click', () => stepChannel(-1));
+    $('ctrl-next').addEventListener('click', () => stepChannel(1));
+    $('ctrl-source').addEventListener('click', () => {
+      if (!currentChannel) return;
+      currentSourceIndex = (currentSourceIndex + 1) % currentChannel.urls.length;
+      playChannel(currentChannel, currentSourceIndex);
+    });
+    $('ctrl-play').addEventListener('click', () => {
+      if (video.paused) video.play().catch(() => {});
+      else video.pause();
+    });
+    $('ctrl-mute').addEventListener('click', () => {
+      userMuted = !userMuted;
+      video.muted = userMuted;
+      $('ctrl-mute').querySelector('.icon-vol').hidden = userMuted;
+      $('ctrl-mute').querySelector('.icon-muted').hidden = !userMuted;
+    });
+    $('volume').addEventListener('input', (e) => {
+      video.volume = Number(e.target.value) / 100;
+      if (video.volume > 0 && userMuted) {
+        userMuted = false;
+        video.muted = false;
+        $('ctrl-mute').querySelector('.icon-vol').hidden = false;
+        $('ctrl-mute').querySelector('.icon-muted').hidden = true;
+      }
+    });
+    $('search').addEventListener('input', () => {
+      $('clear-search').hidden = !$('search').value;
+      renderChannelList();
+    });
+    $('clear-search').addEventListener('click', () => {
+      $('search').value = '';
+      $('clear-search').hidden = true;
+      renderChannelList();
+    });
+    $('refresh-source').addEventListener('click', refreshSource);
+    $('open-settings').addEventListener('click', openSettings);
+    $('modal-close').addEventListener('click', closeSettings);
+    $('settings-modal').addEventListener('click', (e) => {
+      if (e.target === $('settings-modal')) closeSettings();
+    });
+    $('source-reset').addEventListener('click', () => { $('source-input').value = ''; });
+    $('source-save').addEventListener('click', saveSource);
+
+    $('player-area').addEventListener('dblclick', (e) => {
+      if (e.target.closest('.controls')) return;
+      toggleFullscreen();
+    });
+    $('player-area').addEventListener('mousemove', () => {
+      $('controls').classList.add('show');
+      clearTimeout(controlsTimer);
+      controlsTimer = setTimeout(() => $('controls').classList.remove('show'), 3000);
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.target.tagName === 'INPUT') {
+        if (e.key === 'Escape') e.target.blur();
+        return;
+      }
+      switch (e.key) {
+        case 'F11':
+        case 'f11':
+          e.preventDefault();
+          toggleFullscreen();
+          break;
+        case 'Escape':
+          if (!$('settings-modal').hidden) {
+            closeSettings();
+          } else {
+            window.tvAPI.exitFullscreen();
+          }
+          break;
+        case ' ':
+          e.preventDefault();
+          $('ctrl-play').click();
+          break;
+        case 'ArrowUp':
+          e.preventDefault();
+          stepChannel(-1);
+          break;
+        case 'ArrowDown':
+          e.preventDefault();
+          stepChannel(1);
+          break;
+        case 'h':
+        case 'H':
+          toggleMenu();
+          break;
+        case 'm':
+        case 'M':
+          $('ctrl-mute').click();
+          break;
+      }
+    });
+
+    window.tvAPI.onFullscreenChanged((value) => {
+      $('btn-full').title = value ? '退出全屏' : '全屏';
+      $('ctrl-full').title = value ? '退出全屏' : '全屏';
+    });
+    window.tvAPI.onMaximizedChanged((value) => {
+      $('btn-max').title = value ? '还原' : '最大化';
+    });
+  }
+
+  function toggleFullscreen() {
+    window.tvAPI.getWindowState().then((state) => {
+      window.tvAPI.setFullscreen(!state.fullscreen);
+    });
+  }
+
+  /* ---------------- 源设置 ---------------- */
+  function openSettings() {
+    window.tvAPI.getSource().then((s) => {
+      $('source-input').value = s.customSource || '';
+      $('settings-modal').hidden = false;
+    });
+  }
+
+  function closeSettings() {
+    $('settings-modal').hidden = true;
+  }
+
+  function saveSource() {
+    const url = $('source-input').value.trim();
+    window.tvAPI.setSource(url).then(() => {
+      closeSettings();
+      refreshSource();
+    });
+  }
+
+  function setSourceStatus(text, error) {
+    $('source-status').textContent = text;
+    $('source-status').classList.toggle('error', !!error);
+  }
+
+  function useChannels(channels, sourceLabel) {
+    if (!channels || !channels.length) return false;
+    const previousKey = currentChannel ? currentChannel.key : null;
+    allChannels = channels;
+    const keep = previousKey ? channels.find((c) => c.key === previousKey) : null;
+    renderGroupTabs();
+    renderChannelList();
+    if (keep) {
+      currentChannel = keep; // 使用刷新后的最新线路，但不打断当前播放
+      currentSourceIndex = 0;
+    } else {
+      playChannel(findDefaultChannel(channels), 0);
+    }
+    scrollToActive();
+    setSourceStatus(sourceLabel);
+    return true;
+  }
+
+  async function refreshSource() {
+    const btn = $('refresh-source');
+    btn.classList.add('spinning');
+    setSourceStatus('正在更新频道…');
+    try {
+      const result = await window.tvAPI.refreshPlaylist();
+      if (result && result.ok && result.sources && result.sources.length) {
+        const lists = result.sources.map((s) => parseM3U(s.text)).filter((list) => list.length);
+        if (lists.length && useChannels(mergeChannelLists(lists), '在线频道 · 已更新')) {
+          setSourceStatus(
+            '在线源 · ' + new Date(result.updatedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+          );
+        } else {
+          setSourceStatus('在线源不可用，使用内置频道', true);
+        }
+      } else {
+        setSourceStatus('在线源不可用，使用内置频道', true);
+      }
+    } catch (e) {
+      setSourceStatus('更新失败，使用内置频道', true);
+    } finally {
+      btn.classList.remove('spinning');
+    }
+  }
+
+  /* ---------------- 启动 ---------------- */
+  async function init() {
+    bindEvents();
+    setLoading('正在加载频道…', '准备播放中央一套');
+
+    const bundled = await window.tvAPI.getBundledPlaylist();
+    if (!bundled || !useChannels(parseM3U(bundled), '内置频道')) {
+      setError('频道列表加载失败', '请检查程序文件是否完整。');
+    }
+
+    // 首屏已就绪，关闭启动画面
+    window.tvAPI.notifyReady();
+    setTimeout(loadVisibleLogos, 8000);
+
+    // 后台静默更新频道列表（延后，避免与首播抢带宽）
+    setTimeout(refreshSource, 2500);
+    // 每 2 小时自动更新一次
+    setInterval(refreshSource, 2 * 60 * 60 * 1000);
+  }
+
+  if (window.tvAPI) init();
+})();

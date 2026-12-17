@@ -1,0 +1,33 @@
+<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#202029"/>
+      <stop offset="1" stop-color="#09090d"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="54%" r="46%">
+      <stop offset="0" stop-color="#22c55e" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#22c55e" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <circle cx="256" cy="266" r="178" fill="url(#glow)"/>
+
+  <!-- 天线 -->
+  <path d="M192 112 L256 166 L320 112" fill="none" stroke="#e8e8ef" stroke-width="15"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="192" cy="112" r="11" fill="#22c55e"/>
+  <circle cx="320" cy="112" r="11" fill="#22c55e"/>
+
+  <!-- 电视机身 -->
+  <rect x="66" y="164" width="380" height="240" rx="40" fill="#17171f"
+        stroke="#e8e8ef" stroke-width="16"/>
+  <rect x="96" y="194" width="320" height="180" rx="22" fill="#0b0b10"/>
+
+  <!-- 播放键 -->
+  <path d="M222 240 L314 287 L222 334 Z" fill="#22c55e"/>
+
+  <!-- 底座 -->
+  <path d="M214 404 v26 M298 404 v26" stroke="#e8e8ef" stroke-width="15" stroke-linecap="round"/>
+  <path d="M176 438 h160" stroke="#e8e8ef" stroke-width="15" stroke-linecap="round"/>
+</svg>

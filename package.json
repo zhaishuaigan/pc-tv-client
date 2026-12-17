@@ -1,0 +1,62 @@
+{
+  "name": "kan-dianshi",
+  "version": "1.0.0",
+  "description": "看电视 - 简洁好用的局域网/网络电视播放器",
+  "main": "main.js",
+  "author": "看电视",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "icon": "node scripts/make-icon.js",
+    "build": "electron-builder --win --x64 --dir",
+    "build:launcher": "cd launcher && cargo build --release --target x86_64-pc-windows-msvc --offline",
+    "dist": "electron-builder --win --x64 --dir --publish never && node scripts/build-cache-exe.js"
+  },
+  "dependencies": {
+    "flv.js": "1.6.2",
+    "hls.js": "1.7.5"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "png-to-ico": "2.1.8",
+    "sharp": "0.34.5"
+  },
+  "build": {
+    "appId": "com.kandianshi.app",
+    "productName": "看电视",
+    "electronLanguages": ["zh-CN", "en-US"],
+    "artifactName": "看电视-绿色版.exe",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "index.html",
+      "splash.html",
+      "style.css",
+      "renderer.js",
+      "assets/**/*",
+      "vendor/**/*",
+      "build/icon.png",
+      "build/icon.ico",
+      "!node_modules/**/*"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "compression": "maximum",
+    "removePackageScripts": true
+  }
+}
