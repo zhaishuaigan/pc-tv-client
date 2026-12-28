@@ -307,10 +307,37 @@
   });
 
   /* ---------------- 菜单渲染 ---------------- */
+  function centerActiveGroupTab(smooth) {
+    const box = $('group-tabs');
+    const active = box.querySelector('.group-tab.active');
+    if (!active || !box.clientWidth) return;
+    // 给首尾留出足够空间，让任意分类都能滚动到正中
+    let maxW = 0;
+    box.querySelectorAll('.group-tab').forEach((b) => {
+      maxW = Math.max(maxW, b.offsetWidth);
+    });
+    const pad = Math.max(14, Math.round((box.clientWidth - maxW) / 2));
+    box.style.paddingLeft = pad + 'px';
+    box.style.paddingRight = pad + 'px';
+
+    const boxRect = box.getBoundingClientRect();
+    const tabRect = active.getBoundingClientRect();
+    const offset = (tabRect.left + tabRect.width / 2) - (boxRect.left + boxRect.width / 2);
+    const target = box.scrollLeft + offset;
+    const max = Math.max(0, box.scrollWidth - box.clientWidth);
+    const left = Math.min(Math.max(0, target), max);
+    if (smooth && typeof box.scrollTo === 'function') {
+      box.scrollTo({ left, behavior: 'smooth' });
+    } else {
+      box.scrollLeft = left;
+    }
+  }
+
   function renderGroupTabs() {
     const groups = new Set(allChannels.map((c) => c.group));
     const list = GROUP_ORDER.filter((g) => groups.has(g));
     if (!list.includes('全部')) list.unshift('全部');
+    if (!list.includes(activeGroup) && activeGroup !== '全部') activeGroup = list[0] || '全部';
     const box = $('group-tabs');
     box.innerHTML = '';
     list.forEach((g) => {
@@ -320,11 +347,15 @@
       btn.dataset.group = g;
       btn.addEventListener('click', () => {
         activeGroup = g;
-        renderGroupTabs();
+        box.querySelectorAll('.group-tab').forEach((b) => {
+          b.classList.toggle('active', b === btn);
+        });
+        centerActiveGroupTab(true);
         renderChannelList();
       });
       box.appendChild(btn);
     });
+    centerActiveGroupTab(false);
   }
 
   function applyFilter() {
@@ -426,6 +457,7 @@
     const hide = typeof force === 'boolean' ? force : !document.body.classList.contains('menu-hidden');
     document.body.classList.toggle('menu-hidden', hide);
     $('menu-floater').hidden = !hide;
+    if (!hide) requestAnimationFrame(() => centerActiveGroupTab(false));
   }
 
   /* ---------------- 频道切换 ---------------- */
@@ -495,6 +527,8 @@
     });
     $('source-reset').addEventListener('click', () => { $('source-input').value = ''; });
     $('source-save').addEventListener('click', saveSource);
+
+    window.addEventListener('resize', () => centerActiveGroupTab(false));
 
     $('player-area').addEventListener('dblclick', (e) => {
       if (e.target.closest('.controls')) return;
