@@ -214,6 +214,25 @@ ipcMain.handle('source:set', (event, url) => {
   return true;
 });
 
+ipcMain.handle('channel-prefs:get', () => {
+  const s = readSettings();
+  return {
+    favorites: Array.isArray(s.favorites) ? s.favorites : [],
+    pinned: Array.isArray(s.pinned) ? s.pinned : [],
+    deleted: Array.isArray(s.deleted) ? s.deleted : []
+  };
+});
+
+ipcMain.handle('channel-prefs:set', (event, prefs) => {
+  const s = readSettings();
+  const clean = (v) => (Array.isArray(v) ? Array.from(new Set(v.filter((x) => typeof x === 'string' && x))) : []);
+  s.favorites = clean(prefs && prefs.favorites);
+  s.pinned = clean(prefs && prefs.pinned);
+  s.deleted = clean(prefs && prefs.deleted);
+  writeSettings(s);
+  return true;
+});
+
 ipcMain.handle('window:state', () => {
   if (!mainWindow) return { maximized: false, fullscreen: false };
   return { maximized: mainWindow.isMaximized(), fullscreen: mainWindow.isFullScreen() };
