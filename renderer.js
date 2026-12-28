@@ -634,7 +634,7 @@
   function toggleMenu(force) {
     const hide = typeof force === 'boolean' ? force : !document.body.classList.contains('menu-hidden');
     document.body.classList.toggle('menu-hidden', hide);
-    $('menu-floater').hidden = !hide;
+    $('menu-floater').hidden = !hide || document.body.classList.contains('fullscreen');
     if (!hide) requestAnimationFrame(() => centerActiveGroupTab(false));
   }
 
@@ -782,7 +782,7 @@
   function applyFullscreenState(value) {
     const fs = !!value;
     document.body.classList.toggle('fullscreen', fs);
-    // 全屏时自动收起频道列表并显示唤出按钮；退出全屏恢复进入前的菜单状态
+    // 全屏时自动收起频道列表（按 h 可唤出）；退出全屏恢复进入前的菜单状态
     if (fs) {
       preFullscreenMenuHidden = document.body.classList.contains('menu-hidden');
       toggleMenu(true);
