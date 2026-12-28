@@ -18,6 +18,8 @@ contextBridge.exposeInMainWorld('tvAPI', {
   refreshPlaylist: () => ipcRenderer.invoke('playlist:refresh'),
   getSource: () => ipcRenderer.invoke('source:get'),
   setSource: (url) => ipcRenderer.invoke('source:set', url),
+  getChannelPrefs: () => ipcRenderer.invoke('channel-prefs:get'),
+  setChannelPrefs: (prefs) => ipcRenderer.invoke('channel-prefs:set', prefs),
   getWindowState: () => ipcRenderer.invoke('window:state'),
   minimize: () => ipcRenderer.send('window:minimize'),
   maximize: () => ipcRenderer.send('window:maximize'),
