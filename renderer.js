@@ -14,6 +14,7 @@
   let currentChannel = null;
   let currentSourceIndex = 0;
   let prefs = { favorites: [], pinned: [], deleted: [] };
+  let preFullscreenMenuHidden = false;
   let toastTimer = null;
 
   let hls = null;
@@ -772,13 +773,24 @@
       }
     });
 
-    window.tvAPI.onFullscreenChanged((value) => {
-      $('btn-full').title = value ? '退出全屏' : '全屏';
-      $('ctrl-full').title = value ? '退出全屏' : '全屏';
-    });
+    window.tvAPI.onFullscreenChanged(applyFullscreenState);
     window.tvAPI.onMaximizedChanged((value) => {
       $('btn-max').title = value ? '还原' : '最大化';
     });
+  }
+
+  function applyFullscreenState(value) {
+    const fs = !!value;
+    document.body.classList.toggle('fullscreen', fs);
+    // 全屏时自动收起频道列表并显示唤出按钮；退出全屏恢复进入前的菜单状态
+    if (fs) {
+      preFullscreenMenuHidden = document.body.classList.contains('menu-hidden');
+      toggleMenu(true);
+    } else {
+      toggleMenu(preFullscreenMenuHidden);
+    }
+    $('btn-full').title = fs ? '退出全屏' : '全屏';
+    $('ctrl-full').title = fs ? '退出全屏' : '全屏';
   }
 
   function toggleFullscreen() {
@@ -860,6 +872,9 @@
   /* ---------------- 启动 ---------------- */
   async function init() {
     bindEvents();
+    window.tvAPI.getWindowState().then((s) => {
+      if (s && s.fullscreen) applyFullscreenState(true);
+    });
     setLoading('正在加载频道…', '准备播放中央一套');
 
     const [bundled, savedPrefs] = await Promise.all([
