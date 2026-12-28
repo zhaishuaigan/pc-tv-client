@@ -7,11 +7,14 @@
 
   const GROUP_ORDER = ['央视', '卫视', '地方台', '电影', '纪录', '少儿', '春晚', '其他'];
 
+  let sourceChannels = [];
   let allChannels = [];
   let filteredChannels = [];
   let activeGroup = '央视';
   let currentChannel = null;
   let currentSourceIndex = 0;
+  let prefs = { favorites: [], pinned: [], deleted: [] };
+  let toastTimer = null;
 
   let hls = null;
   let flvPlayer = null;
@@ -133,6 +136,32 @@
       });
     });
     return sortChannels(Array.from(map.values()));
+  }
+
+  /* ---------------- 频道偏好（收藏 / 置顶 / 删除） ---------------- */
+  function applyPrefsToChannels() {
+    const fav = new Set(prefs.favorites);
+    const pin = new Set(prefs.pinned);
+    const del = new Set(prefs.deleted);
+    allChannels = sourceChannels.filter((c) => !del.has(c.key));
+    allChannels.forEach((c) => {
+      c.favorite = fav.has(c.key);
+      c.pinned = pin.has(c.key);
+    });
+  }
+
+  function savePrefs() {
+    if (window.tvAPI && window.tvAPI.setChannelPrefs) {
+      window.tvAPI.setChannelPrefs(prefs).catch(() => {});
+    }
+  }
+
+  function showToast(text) {
+    const el = $('toast');
+    el.textContent = text;
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 2200);
   }
 
   function findDefaultChannel(channels) {
@@ -336,8 +365,9 @@
   function renderGroupTabs() {
     const groups = new Set(allChannels.map((c) => c.group));
     const list = GROUP_ORDER.filter((g) => groups.has(g));
+    if (!list.includes('收藏')) list.unshift('收藏');
     if (!list.includes('全部')) list.unshift('全部');
-    if (!list.includes(activeGroup) && activeGroup !== '全部') activeGroup = list[0] || '全部';
+    if (!list.includes(activeGroup)) activeGroup = list[0] || '全部';
     const box = $('group-tabs');
     box.innerHTML = '';
     list.forEach((g) => {
@@ -360,11 +390,19 @@
 
   function applyFilter() {
     const term = $('search').value.trim().toLowerCase();
-    filteredChannels = term
-      ? allChannels.filter((c) => c.name.toLowerCase().includes(term) || c.group.includes(term))
-      : activeGroup === '全部'
-        ? allChannels.slice()
-        : allChannels.filter((c) => c.group === activeGroup);
+    let list;
+    if (term) {
+      list = allChannels.filter((c) => c.name.toLowerCase().includes(term) || c.group.includes(term));
+    } else if (activeGroup === '全部') {
+      list = allChannels.slice();
+    } else if (activeGroup === '收藏') {
+      list = allChannels.filter((c) => c.favorite);
+    } else {
+      list = allChannels.filter((c) => c.group === activeGroup);
+    }
+    // 置顶频道始终排在所属分组最前
+    list.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
+    filteredChannels = list;
     $('channel-count').textContent = filteredChannels.length;
   }
 
@@ -375,7 +413,9 @@
     if (!filteredChannels.length) {
       const tip = document.createElement('div');
       tip.className = 'empty-tip';
-      tip.textContent = '没有找到匹配的频道\n换个关键词试试';
+      tip.textContent = activeGroup === '收藏' && !$('search').value.trim()
+        ? '还没有收藏的频道\n在频道上右键即可收藏'
+        : '没有找到匹配的频道\n换个关键词试试';
       tip.style.whiteSpace = 'pre-line';
       box.appendChild(tip);
       return;
@@ -420,12 +460,26 @@
 
       item.appendChild(logo);
       item.appendChild(meta);
+      if (ch.favorite || ch.pinned) {
+        const flags = document.createElement('span');
+        flags.className = 'ch-flags';
+        if (ch.favorite) {
+          flags.insertAdjacentHTML('beforeend',
+            '<svg class="ch-flag star" viewBox="0 0 20 20"><path d="M10 2.2l2.4 5 5.5.8-4 3.9.9 5.5-4.8-2.5-4.8 2.5.9-5.5-4-3.9 5.5-.8z"/></svg>');
+        }
+        if (ch.pinned) {
+          flags.insertAdjacentHTML('beforeend',
+            '<svg class="ch-flag pin" viewBox="0 0 20 20"><path d="M9 2.5h2l.6 5.2 3.4 2.6v1.5H5v-1.5l3.4-2.6zM10 11.8v5.7"/></svg>');
+        }
+        item.appendChild(flags);
+      }
       if (currentChannel && currentChannel.id === ch.id) {
         const dot = document.createElement('span');
         dot.className = 'ch-live';
         item.appendChild(dot);
       }
       item.addEventListener('click', () => playChannel(ch, 0));
+      item.addEventListener('contextmenu', (e) => openChannelContextMenu(e, ch, item));
       frag.appendChild(item);
     });
     box.appendChild(frag);
@@ -450,6 +504,129 @@
   function scrollToActive() {
     const el = document.querySelector('.channel-item.active');
     if (el) el.scrollIntoView({ block: 'nearest' });
+  }
+
+  /* ---------------- 频道右键菜单 ---------------- */
+  const CTX_ICONS = {
+    star: '<svg viewBox="0 0 20 20"><path d="M10 2.5l2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.5-4.8 2.5.9-5.4-3.9-3.8 5.4-.8z"/></svg>',
+    pin: '<svg viewBox="0 0 20 20"><path d="M9 2.5h2l.6 5.2 3.4 2.6v1.5H5v-1.5l3.4-2.6zM10 11.8v5.7"/></svg>',
+    switch: '<svg viewBox="0 0 20 20"><path d="M4 6h11l-2.5-2.5M16 14H5l2.5 2.5"/></svg>',
+    trash: '<svg viewBox="0 0 20 20"><path d="M4 5.5h12M8 5.5V3.8h4v1.7M6 5.5l.8 11h6.4l.8-11M8.5 8.5v5M11.5 8.5v5"/></svg>'
+  };
+
+  function closeContextMenu() {
+    const menu = $('channel-context-menu');
+    if (!menu.hidden) menu.hidden = true;
+    document.querySelectorAll('.channel-item.context-target').forEach((el) => el.classList.remove('context-target'));
+  }
+
+  function openChannelContextMenu(e, ch, item) {
+    e.preventDefault();
+    e.stopPropagation();
+    closeContextMenu();
+    item.classList.add('context-target');
+
+    const menu = $('channel-context-menu');
+    menu.innerHTML = '';
+    const addItem = (label, iconKey, action, cls) => {
+      const btn = document.createElement('button');
+      btn.className = 'ctx-item' + (cls ? ' ' + cls : '');
+      btn.type = 'button';
+      btn.innerHTML = CTX_ICONS[iconKey] + '<span></span>';
+      btn.lastElementChild.textContent = label;
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        closeContextMenu();
+        action();
+      });
+      menu.appendChild(btn);
+    };
+
+    addItem(ch.favorite ? '取消收藏' : '收藏频道', 'star',
+      () => toggleFavorite(ch), ch.favorite ? 'checked' : '');
+    addItem(ch.pinned ? '取消置顶' : '置顶频道', 'pin',
+      () => togglePinned(ch), ch.pinned ? 'checked' : '');
+    addItem('切换线路', 'switch', () => {
+      if (currentChannel && currentChannel.key === ch.key && ch.urls.length > 1) {
+        currentSourceIndex = (currentSourceIndex + 1) % ch.urls.length;
+        playChannel(ch, currentSourceIndex);
+      } else {
+        playChannel(ch, 0);
+      }
+    });
+    const sep = document.createElement('div');
+    sep.className = 'ctx-sep';
+    menu.appendChild(sep);
+    addItem('删除频道', 'trash', () => deleteChannel(ch), 'danger');
+
+    menu.hidden = false;
+    const rect = menu.getBoundingClientRect();
+    let x = e.clientX;
+    let y = e.clientY;
+    if (x + rect.width > window.innerWidth - 8) x = Math.max(8, e.clientX - rect.width);
+    if (y + rect.height > window.innerHeight - 8) y = Math.max(8, e.clientY - rect.height);
+    menu.style.left = Math.max(8, x) + 'px';
+    menu.style.top = Math.max(8, y) + 'px';
+  }
+
+  function toggleFavorite(ch) {
+    const i = prefs.favorites.indexOf(ch.key);
+    const added = i < 0;
+    if (added) prefs.favorites.push(ch.key);
+    else prefs.favorites.splice(i, 1);
+    ch.favorite = added;
+    savePrefs();
+    renderChannelList();
+    showToast(added ? '已收藏 ' + ch.name : '已取消收藏');
+  }
+
+  function togglePinned(ch) {
+    const i = prefs.pinned.indexOf(ch.key);
+    const added = i < 0;
+    if (added) prefs.pinned.push(ch.key);
+    else prefs.pinned.splice(i, 1);
+    ch.pinned = added;
+    savePrefs();
+    renderChannelList();
+    showToast(added ? '已置顶 ' + ch.name : '已取消置顶');
+  }
+
+  function deleteChannel(ch) {
+    if (!prefs.deleted.includes(ch.key)) prefs.deleted.push(ch.key);
+    prefs.favorites = prefs.favorites.filter((k) => k !== ch.key);
+    prefs.pinned = prefs.pinned.filter((k) => k !== ch.key);
+    savePrefs();
+    const wasCurrent = currentChannel && currentChannel.key === ch.key;
+    applyPrefsToChannels();
+    renderGroupTabs();
+    renderChannelList();
+    if (wasCurrent) {
+      const next = filteredChannels[0] || allChannels[0];
+      if (next) playChannel(next, 0);
+      else {
+        stopCurrent();
+        setError('没有可播放的频道', '可在设置中恢复已删除的频道');
+      }
+    }
+    showToast('已删除 ' + ch.name + '，可在设置中恢复');
+  }
+
+  function updateRestoreRow() {
+    const n = prefs.deleted.length;
+    $('restore-row').hidden = n === 0;
+    $('restore-tip').textContent = '已删除 ' + n + ' 个频道';
+  }
+
+  function restoreDeleted() {
+    const n = prefs.deleted.length;
+    if (!n) return;
+    prefs.deleted = [];
+    savePrefs();
+    applyPrefsToChannels();
+    renderGroupTabs();
+    renderChannelList();
+    updateRestoreRow();
+    showToast('已恢复 ' + n + ' 个频道');
   }
 
   /* ---------------- 菜单显示/隐藏 ---------------- */
@@ -527,8 +704,20 @@
     });
     $('source-reset').addEventListener('click', () => { $('source-input').value = ''; });
     $('source-save').addEventListener('click', saveSource);
+    $('restore-deleted').addEventListener('click', restoreDeleted);
 
-    window.addEventListener('resize', () => centerActiveGroupTab(false));
+    $('channel-context-menu').addEventListener('click', (e) => e.stopPropagation());
+    document.addEventListener('click', closeContextMenu);
+    document.addEventListener('contextmenu', (e) => {
+      if (!e.target.closest('.channel-item')) closeContextMenu();
+    });
+    window.addEventListener('scroll', closeContextMenu, true);
+    window.addEventListener('blur', closeContextMenu);
+
+    window.addEventListener('resize', () => {
+      closeContextMenu();
+      centerActiveGroupTab(false);
+    });
 
     $('player-area').addEventListener('dblclick', (e) => {
       if (e.target.closest('.controls')) return;
@@ -552,7 +741,9 @@
           toggleFullscreen();
           break;
         case 'Escape':
-          if (!$('settings-modal').hidden) {
+          if (!$('channel-context-menu').hidden) {
+            closeContextMenu();
+          } else if (!$('settings-modal').hidden) {
             closeSettings();
           } else {
             window.tvAPI.exitFullscreen();
@@ -600,6 +791,7 @@
   function openSettings() {
     window.tvAPI.getSource().then((s) => {
       $('source-input').value = s.customSource || '';
+      updateRestoreRow();
       $('settings-modal').hidden = false;
     });
   }
@@ -624,8 +816,9 @@
   function useChannels(channels, sourceLabel) {
     if (!channels || !channels.length) return false;
     const previousKey = currentChannel ? currentChannel.key : null;
-    allChannels = channels;
-    const keep = previousKey ? channels.find((c) => c.key === previousKey) : null;
+    sourceChannels = channels;
+    applyPrefsToChannels();
+    const keep = previousKey ? allChannels.find((c) => c.key === previousKey) : null;
     renderGroupTabs();
     renderChannelList();
     if (keep) {
@@ -669,7 +862,15 @@
     bindEvents();
     setLoading('正在加载频道…', '准备播放中央一套');
 
-    const bundled = await window.tvAPI.getBundledPlaylist();
+    const [bundled, savedPrefs] = await Promise.all([
+      window.tvAPI.getBundledPlaylist(),
+      window.tvAPI.getChannelPrefs ? window.tvAPI.getChannelPrefs() : Promise.resolve({})
+    ]);
+    prefs = {
+      favorites: (savedPrefs && savedPrefs.favorites) || [],
+      pinned: (savedPrefs && savedPrefs.pinned) || [],
+      deleted: (savedPrefs && savedPrefs.deleted) || []
+    };
     if (!bundled || !useChannels(parseM3U(bundled), '内置频道')) {
       setError('频道列表加载失败', '请检查程序文件是否完整。');
     }
