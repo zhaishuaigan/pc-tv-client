@@ -145,6 +145,10 @@
         <label class="field-label" for="source-input">自定义频道源（M3U 地址）</label>
         <input class="field-input" id="source-input" type="text" placeholder="留空则使用内置默认源" spellcheck="false" />
         <p class="field-tip">程序启动会自动更新频道列表。若默认源不可用，可在此填入其他 M3U 订阅地址。</p>
+        <div class="restore-row" id="restore-row" hidden>
+          <span id="restore-tip">已删除 0 个频道</span>
+          <button class="btn-ghost" id="restore-deleted">恢复全部</button>
+        </div>
         <div class="modal-actions">
           <button class="btn-ghost" id="source-reset">使用默认</button>
           <button class="btn-primary" id="source-save">保存并刷新</button>
@@ -152,6 +156,12 @@
       </div>
     </div>
   </div>
+
+  <!-- 频道列表右键菜单 -->
+  <div class="context-menu" id="channel-context-menu" hidden></div>
+
+  <!-- 轻提示 -->
+  <div class="toast" id="toast" hidden></div>
 
   <script src="vendor/hls.min.js"></script>
   <script src="vendor/flv.min.js"></script>
