@@ -11,8 +11,6 @@ const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36';
 
 const REMOTE_SOURCES = [
-  'https://cdn.jsdelivr.net/gh/Qingyxiong/live-sources@main/live.m3u',
-  'https://live.zbds.top/tv/iptv4.m3u',
   'https://peterhchina.github.io/iptv/CNTV-V4.m3u'
 ];
 
@@ -87,6 +85,24 @@ function validPlaylist(text) {
   return typeof text === 'string' && /#EXTM3U/i.test(text) && /#EXTINF/i.test(text) && text.length > 500;
 }
 
+// 在线源不含 CCTV-1 时，从内置快照补入 CCTV-1 线路，保证打开即播中央一套
+function bundledCctv1() {
+  try {
+    const lines = fs.readFileSync(path.join(__dirname, 'assets', 'channels.m3u'), 'utf8').split(/\r?\n/);
+    const out = [];
+    for (let i = 0; i < lines.length - 1; i++) {
+      const line = lines[i].trim();
+      if (/^#EXTINF/i.test(line) && /(?:^|,)\s*CCTV\s*[-—_]?\s*1(?:\s|$)/i.test(line)) {
+        const url = lines[i + 1].trim();
+        if (/^(https?:\/\/|rtmp:\/\/)/i.test(url)) out.push(line, url);
+      }
+    }
+    return out.join('\n');
+  } catch (e) {
+    return '';
+  }
+}
+
 async function refreshPlaylist() {
   const custom = (readSettings().customSource || '').trim();
   const candidates = custom ? [custom, ...REMOTE_SOURCES] : REMOTE_SOURCES;
@@ -105,6 +121,10 @@ async function refreshPlaylist() {
     }
   });
   if (!sources.length) return { ok: false, error: errors.join('\n') };
+  const cctv1 = bundledCctv1();
+  if (cctv1) {
+    sources.forEach((s) => { s.text = s.text.replace(/\s*$/, '') + '\n' + cctv1 + '\n'; });
+  }
   const settings = readSettings();
   settings.lastGoodSource = sources[0].source;
   settings.lastRefresh = new Date().toISOString();
