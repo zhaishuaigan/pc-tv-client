@@ -7,7 +7,8 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -253,30 +254,30 @@ fn read_payload(exe: &std::path::Path) -> Result<Payload, String> {
 }
 
 fn extract(payload: &Payload, exe: &std::path::Path, cache: &std::path::Path) -> Result<(), String> {
-    let mut f = File::open(exe).map_err(|e| e.to_string())?;
-    f.seek(SeekFrom::Start(payload.offset)).map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; payload.len as usize];
-    f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    // 7z LZMA2 固实压缩不支持逐文件回调，后台平滑推进进度条
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let anim = thread::spawn(move || {
+        let mut p = 5u32;
+        while !stop_flag.load(Ordering::Relaxed) && p < 90 {
+            post_progress(p);
+            p += ((90 - p) / 20).max(1);
+            thread::sleep(Duration::from_millis(180));
+        }
+    });
 
-    let mut archive = zip::ZipArchive::new(Cursor::new(buf)).map_err(|e| e.to_string())?;
-    let total = archive.len();
-    for i in 0..total {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().replace('\\', "/");
-        if name.starts_with('/') || name.split('/').any(|p| p == "..") { continue; }
-        let out = cache.join(&name);
-        if entry.is_dir() {
-            fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-            continue;
-        }
-        if let Some(parent) = out.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let mut dst = File::create(&out).map_err(|e| e.to_string())?;
-        std::io::copy(&mut entry, &mut dst).map_err(|e| e.to_string())?;
-        post_progress(((i + 1) * 80 / total + 5) as u32);
-    }
-    Ok(())
+    let result = (|| -> Result<(), String> {
+        let mut f = File::open(exe).map_err(|e| e.to_string())?;
+        f.seek(SeekFrom::Start(payload.offset)).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; payload.len as usize];
+        f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        sevenz_rust::decompress(Cursor::new(buf), cache)
+            .map_err(|e| format!("解压失败：{}", e))
+    })();
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = anim.join();
+    result
 }
 
 fn show_error(msg: &str) {

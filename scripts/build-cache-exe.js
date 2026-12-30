@@ -1,9 +1,9 @@
 /**
  * 生成「带启动画面 + 缓存复用」的绿色版 exe。
  *
- * 文件结构：[原生启动器 exe] + [应用 zip] + [72 字节页脚]
- * 启动器双击后立即显示启动画面；命中缓存则直接启动，
- * 未命中才解压 zip 到缓存目录并显示实时进度。
+ * 文件结构：[原生启动器 exe] + [7z LZMA2 应用包] + [72 字节页脚]
+ * 缓存命中：直接启动应用，不显示任何启动画面；
+ * 缓存未命中：显示启动画面并后台解压，显示实时进度。
  */
 const fs = require('fs');
 const path = require('path');
@@ -12,31 +12,42 @@ const { execFileSync } = require('child_process');
 
 const root = path.join(__dirname, '..');
 const unpacked = path.join(root, 'dist', 'win-unpacked');
-const launcher = path.join(root, 'launcher', 'target', 'x86_64-pc-windows-msvc', 'release', 'kd-launcher.exe');
-const payload = path.join(root, 'dist', 'payload.zip');
+const launcher = path.join(root, 'launcher', 'target', 'x86_64-pc-windows-gnu', 'release', 'kd-launcher.exe');
+const payload = path.join(root, 'dist', 'payload.7z');
 const output = path.join(root, 'dist', '看电视-绿色版.exe');
 const rcedit = path.join(process.env.LOCALAPPDATA || '', 'electron-builder', 'Cache',
   'winCodeSign', 'winCodeSign-2.6.0', 'rcedit-x64.exe');
 
-const PYTHON_ZIP = [
-  'import sys, os, zipfile',
-  'src, dst = sys.argv[1], sys.argv[2]',
-  "with zipfile.ZipFile(dst, 'w', compression=zipfile.ZIP_BZIP2, compresslevel=9, allowZip64=True) as z:",
-  '    for root, dirs, files in os.walk(src):',
-  '        for name in files:',
-  '            full = os.path.join(root, name)',
-  "            arc = os.path.relpath(full, src).replace('\\\\', '/')",
-  '            z.write(full, arc)',
-  "print('  压缩后:', os.path.getsize(dst), 'bytes')",
-].join('\n');
+// 播放器只用了 HLS/FLV 视频播放，不需要 WebGPU / Vulkan / DXC 着色器编译器
+const REMOVED_FILES = [
+  'dxcompiler.dll',           // DXC 着色器编译器（WebGPU/D3D12）
+  'vk_swiftshader.dll',       // SwiftShader 软件 Vulkan
+  'vulkan-1.dll',             // Vulkan 加载器
+  'vk_swiftshader_icd.json',  // Vulkan ICD 描述
+  'd3dcompiler_47.dll',       // D3D 着色器编译器
+  'LICENSES.chromium.html',   // Chromium 开源声明
+  'LICENSE.electron.txt',     // Electron 许可
+  'electron_wer.dll'          // Windows 错误报告
+];
+
+function find7z() {
+  const candidates = [
+    'C:/Program Files/7-Zip/7z.exe',
+    'C:/Program Files (x86)/7-Zip/7z.exe',
+    '7z'
+  ];
+  for (const c of candidates) {
+    if (c === '7z' || fs.existsSync(c)) return c;
+  }
+  throw new Error('未找到 7-Zip，请安装 7-Zip 后重试');
+}
 
 function main() {
   for (const f of [unpacked, launcher]) {
     if (!fs.existsSync(f)) throw new Error('缺少输入文件: ' + f);
   }
 
-  console.log('[1/4] 精简语言包并压缩应用文件…');
-  // Electron 自带 55 个语言包共约 49 MB，界面为中文，仅保留 zh-CN 与英文回退
+  console.log('[1/4] 精简语言包与无用组件…');
   const locales = path.join(unpacked, 'locales');
   if (fs.existsSync(locales)) {
     let removed = 0;
@@ -47,13 +58,25 @@ function main() {
     }
     console.log('  已删除语言包:', removed, '个');
   }
-  execFileSync('python', ['-c', PYTHON_ZIP, unpacked, payload], { stdio: 'inherit' });
+  for (const name of REMOVED_FILES) {
+    const file = path.join(unpacked, name);
+    if (fs.existsSync(file)) { fs.unlinkSync(file); console.log('  已删除:', name); }
+  }
+
+  console.log('[2/4] 7z LZMA2 极限压缩应用文件…');
+  try { fs.unlinkSync(payload); } catch (_) {}
+  // 从 unpacked 目录内部打包 "."，保证解压后文件直接落在缓存根目录
+  execFileSync(find7z(), [
+    'a', '-t7z', '-mx=9', '-mfb=64', '-md=64m', '-ms=on', '-y',
+    payload, '.'
+  ], { cwd: unpacked, stdio: ['ignore', 'pipe', 'pipe'] });
 
   const zipSize = fs.statSync(payload).size;
   const tag = crypto.createHash('sha256')
     .update(fs.readFileSync(payload))
     .digest('hex').slice(0, 24);
-  console.log('[2/4] 缓存标识:', tag);
+  console.log('  压缩包:', (zipSize / 1024 / 1024).toFixed(1), 'MB');
+  console.log('  缓存标识:', tag);
 
   console.log('[3/4] 写入应用图标…');
   const icon = path.join(root, 'build', 'icon.ico');
